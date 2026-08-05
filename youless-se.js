@@ -219,6 +219,15 @@ module.exports = function(RED) {
         return result;
     }
 
+    // Basic hostname/IP sanity check. node.host is config-time (set in the
+    // editor, not overridable by incoming messages) but it is interpolated
+    // directly into the request URL, so reject anything containing
+    // characters that have no place in a hostname/IPv4/IPv6 address.
+    const HOST_PATTERN = /^[a-zA-Z0-9.\-:]+$/;
+    function isValidHost(host) {
+        return typeof host === 'string' && host.trim() !== "" && HOST_PATTERN.test(host.trim());
+    }
+
     // Helper function to parse numeric string that might contain a comma instead of a period
     function parseNumericString(str) {
         if (typeof str !== 'string') return str;
@@ -251,6 +260,7 @@ module.exports = function(RED) {
         // Status management
         let intervalId = null;
         let errorCount = 0;
+        let fetchInProgress = false; // guards against overlapping polls if a fetch outlasts the interval
         const MAX_ERRORS = 10;
         let cachedModel = null;
         
@@ -456,7 +466,14 @@ module.exports = function(RED) {
                 node.status({fill: "red", shape: "dot", text: "missing host configuration"});
                 return false;
             }
-            
+
+            // Basic sanity check on the host value before it gets interpolated into request URLs
+            if (!isValidHost(node.host)) {
+                node.error("Host/IP address contains invalid characters");
+                node.status({fill: "red", shape: "dot", text: "invalid host configuration"});
+                return false;
+            }
+
             // Check for required model
             if (!node.model || !["LS110", "LS120"].includes(node.model)) {
                 node.error("Valid model (LS110/LS120) is required but not configured");
@@ -475,6 +492,13 @@ module.exports = function(RED) {
 
         // Fetch data from YouLess meter
         async function fetchData() {
+            // Skip this tick if the previous poll is still in flight, so a
+            // slow response can't overlap with the next scheduled call
+            if (fetchInProgress) {
+                node.warn("Skipping poll: previous fetch still in progress");
+                return;
+            }
+            fetchInProgress = true;
             try {
                 // Validate configuration first
                 if (!validateConfig()) {
@@ -538,8 +562,10 @@ module.exports = function(RED) {
                 if (errorCount === MAX_ERRORS) {
                     node.error(`YouLess unreachable for ${MAX_ERRORS} polls — retrying`);
                 }
+            } finally {
+                fetchInProgress = false;
             }
-        }    
+        }
         // Start polling
         function startPolling() {
             // If already polling, don't start again
@@ -624,7 +650,8 @@ module.exports = function(RED) {
             const devices = await discoverYouLess();
             res.json({ devices: devices });
         } catch (error) {
-            res.status(500).json({ error: error.message });
+            RED.log.error(`YouLess discovery failed: ${error.message}`);
+            res.status(500).json({ error: "Discovery failed" });
         }
     });
 };
