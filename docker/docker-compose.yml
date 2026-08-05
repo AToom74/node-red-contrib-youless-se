@@ -1,0 +1,22 @@
+# Example: run a custom Node-RED image with node-red-contrib-youless-se
+# baked in, built from ./Dockerfile in this folder.
+#
+# Usage (from this docker/ folder):
+#   docker compose build
+#   docker compose up -d
+
+services:
+  node-red:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        YOULESS_SE_REF: v1.2.0
+    ports:
+      - "1880:1880"
+    volumes:
+      - node_red_data:/data
+    restart: unless-stopped
+
+volumes:
+  node_red_data:

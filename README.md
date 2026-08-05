@@ -1,6 +1,21 @@
 # node-red-contrib-youless-se
 Node-red contrib for Youless
 
+## Installation
+
+This fork is not published on the npm registry (the name is already taken
+by the original `node-red-contrib-youless`). If you run Node-RED in
+Docker, see [docker/README.md](docker/README.md) for a `Dockerfile` that
+bakes this node into your image at build time, so you don't need to
+`npm install` by hand inside a running container.
+
+For a non-Docker install, run inside your Node-RED user directory
+(`~/.node-red` by default):
+
+```bash
+npm install github:AToom74/node-red-contrib-youless-se#v1.2.0
+```
+
 Why this fork
 
 Upstream permanently stopped polling after MAX_ERRORS (10) consecutive
