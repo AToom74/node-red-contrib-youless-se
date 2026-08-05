@@ -7,11 +7,13 @@
             host: {value: "", required: true, validate: function(v) { return v && v.trim() !== ""; }},
             interval: {value: 10, required: true, validate: RED.validators.number()},
             model: {value: "LS110", required: true},
-            password: {value: ""},
             startAutomatically: {value: true},
             showNegativeCurrent: {value: false},
             customTopic: {value: ""},
             decimalPlaces: {value: -1}
+        },
+        credentials: {
+            password: {type: "password"}
         },
         inputs: 1,
         outputs: 1,

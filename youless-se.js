@@ -232,7 +232,7 @@ module.exports = function(RED) {
         this.interval = parseInt(config.interval, 10) || 10;
         this.name = config.name || "YouLess SE";
         this.model = config.model || "LS110";
-        this.password = config.password || "";
+        this.password = (this.credentials && this.credentials.password) || "";
         this.startAutomatically = config.startAutomatically !== false; // Ensure proper boolean conversion
         this.showNegativeCurrent = config.showNegativeCurrent || false;
         this.customTopic = config.customTopic || "";
@@ -598,7 +598,11 @@ module.exports = function(RED) {
         });
     }
 
-    RED.nodes.registerType("youless-se", YoulessNode);
+    RED.nodes.registerType("youless-se", YoulessNode, {
+        credentials: {
+            password: {type: "password"}
+        }
+    });
     
     // Node configuration in the admin UI
     RED.httpAdmin.get("/youless-se/models", function(req, res) {
