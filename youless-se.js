@@ -148,29 +148,34 @@ module.exports = function(RED) {
         }
     }
 
+    // Maximum number of IPs to probe concurrently, to avoid opening
+    // hundreds of simultaneous connections against the LAN at once.
+    const SCAN_CONCURRENCY = 20;
+
     // Main YouLess discovery function
     async function discoverYouLess() {
         const networks = getLocalNetworks();
         const devices = [];
-        const scanPromises = [];
-        
-        // Scan each network
+        const ips = [];
+
+        // Build the full list of IPs to scan (1-254 for typical home networks)
         for (const network of networks) {
-            // Scan range of IPs (1-254 for typical home networks)
             for (let i = 1; i <= 254; i++) {
-                const ip = `${network.base}.${i}`;
-                scanPromises.push(
-                    pingYouLess(ip).then(result => {
-                        if (result) {
-                            devices.push(result);
-                        }
-                    })
-                );
+                ips.push(`${network.base}.${i}`);
             }
         }
-        
-        // Wait for all scans to complete
-        await Promise.all(scanPromises);
+
+        // Scan in bounded batches instead of firing every request at once
+        for (let i = 0; i < ips.length; i += SCAN_CONCURRENCY) {
+            const batch = ips.slice(i, i + SCAN_CONCURRENCY);
+            const results = await Promise.all(batch.map(pingYouLess));
+            for (const result of results) {
+                if (result) {
+                    devices.push(result);
+                }
+            }
+        }
+
         return devices;
     }
 
@@ -601,16 +606,16 @@ module.exports = function(RED) {
     RED.nodes.registerType("youless-se", YoulessNode);
     
     // Node configuration in the admin UI
-    RED.httpAdmin.get("/youless-se/models", function(req, res) {
+    RED.httpAdmin.get("/youless-se/models", RED.auth.needsPermission("youless-se.read"), function(req, res) {
         const models = [
             { value: "LS110", label: "LS110 (Basic model)" },
             { value: "LS120", label: "LS120 (with S0 pulse counter)" }
         ];
         res.json(models);
     });
-    
+
     // Add auto-discover endpoint
-    RED.httpAdmin.get("/youless-se/discover", async function(req, res) {
+    RED.httpAdmin.get("/youless-se/discover", RED.auth.needsPermission("youless-se.read"), async function(req, res) {
         try {
             const devices = await discoverYouLess();
             res.json({ devices: devices });
