@@ -239,17 +239,9 @@ function isValidHost(host) {
     return typeof host === 'string' && host.trim() !== "" && HOST_PATTERN.test(host.trim());
 }
 
-// Delivery or return block of the LS120. A tariff the meter does not report is null and left out of the
-// total; when neither tariff is reported there is no block at all (instead of a reading of 0).
-function tariffBlock(tariff1, tariff2) {
-    const has1 = Number.isFinite(tariff1);
-    const has2 = Number.isFinite(tariff2);
-    if (!has1 && !has2) return undefined;
-    return {
-        total: (has1 ? tariff1 : 0) + (has2 ? tariff2 : 0),
-        tariff1: has1 ? tariff1 : null,
-        tariff2: has2 ? tariff2 : null
-    };
+// True for a usable power reading. A numeric string still counts, as before; null, '' and text do not.
+function hasPower(value) {
+    return value !== null && value !== '' && value !== undefined && Number.isFinite(Number(value));
 }
 
 // Helper function to parse numeric string that might contain a comma instead of a period
@@ -326,7 +318,7 @@ module.exports = function(RED) {
             const data = response.data;
             
             // A 200 without a numeric power (an HTML page, an empty body) is not a reading
-            if (!data || !Number.isFinite(data.pwr)) {
+            if (!data || !hasPower(data.pwr)) {
                 throw new Error('Unexpected response from /a?f=j: no numeric "pwr"');
             }
 
@@ -366,7 +358,7 @@ module.exports = function(RED) {
 
             // An empty array or a reading without a numeric power is not a reading
             const first = Array.isArray(energyResponse.data) ? energyResponse.data[0] : undefined;
-            if (!first || !Number.isFinite(first.pwr)) {
+            if (!first || !hasPower(first.pwr)) {
                 throw new Error('Unexpected response from /e?f=j: no numeric "pwr"');
             }
 
@@ -383,10 +375,17 @@ module.exports = function(RED) {
                 meterData.net = data.net;  // Net meter reading (can be negative if generating more than consuming)
                 
                 // P1/P2 are delivery (consumption) meters, N1/N2 are return (generation) meters
-                const delivered = tariffBlock(data.p1, data.p2);
-                if (delivered) meterData.delivered = delivered;
-                const returned = tariffBlock(data.n1, data.n2);
-                if (returned) meterData.returned = returned;
+                meterData.delivered = {
+                    total: (data.p1 || 0) + (data.p2 || 0),
+                    tariff1: data.p1 || 0,
+                    tariff2: data.p2 || 0
+                };
+                
+                meterData.returned = {
+                    total: (data.n1 || 0) + (data.n2 || 0),
+                    tariff1: data.n1 || 0,
+                    tariff2: data.n2 || 0
+                };
                 
                 // S0 pulse counter
                 if (data.cs0 !== undefined) {
@@ -699,4 +698,4 @@ module.exports = function(RED) {
 };
 
 // Exported for the tests only; Node-RED ignores extra properties on the module function.
-module.exports.helpers = { pingYouLess, subnetHosts, isContainerInterface, tariffBlock };
+module.exports.helpers = { pingYouLess, subnetHosts, isContainerInterface };

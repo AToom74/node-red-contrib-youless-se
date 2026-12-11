@@ -4,7 +4,7 @@ const assert = require("assert");
 const http = require("http");
 const helper = require("node-red-node-test-helper");
 const youlessNode = require("../youless-se.js");
-const { pingYouLess, subnetHosts, isContainerInterface, tariffBlock } = youlessNode.helpers;
+const { pingYouLess, subnetHosts, isContainerInterface } = youlessNode.helpers;
 
 helper.init(require.resolve("node-red"));
 
@@ -313,19 +313,20 @@ describe("youless-se node", function () {
             assert.match(lastStatus(node).text, /^error/);
         });
 
-        it("leaves out the delivery and return blocks the meter does not report", async () => {
+        it("keeps reporting 0 for delivery and return tariffs the meter does not send (unchanged)", async () => {
             meter = await fakeMeter({ "/d": { model: "LS120" }, "/e?f=j": [{ pwr: 100, net: 5000 }] });
             const { out } = await start({ host: meter.host, model: "LS120" });
             const { payload } = await nextMessage(out);
-            assert.strictEqual(payload.power, 100);
-            assert.strictEqual(payload.delivered, undefined);
-            assert.strictEqual(payload.returned, undefined);
+            assert.deepStrictEqual(payload.delivered, { total: 0, tariff1: 0, tariff2: 0 });
+            assert.deepStrictEqual(payload.returned, { total: 0, tariff1: 0, tariff2: 0 });
         });
 
-        it("keeps a missing tariff as null and a reported 0 as 0", () => {
-            assert.deepStrictEqual(tariffBlock(5, undefined), { total: 5, tariff1: 5, tariff2: null });
-            assert.deepStrictEqual(tariffBlock(0, 0), { total: 0, tariff1: 0, tariff2: 0 });
-            assert.strictEqual(tariffBlock(undefined, undefined), undefined);
+        it("still accepts a power that arrives as a numeric string, and passes it on unchanged", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS110" }, "/a?f=j": { cnt: "1", pwr: "250" } });
+            const { out } = await start({ host: meter.host });
+            const { payload } = await nextMessage(out);
+            assert.strictEqual(payload.power, "250");
+            assert.strictEqual(payload.powerAbsolute, 250);
         });
     });
 });
