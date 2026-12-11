@@ -1,2 +1,4 @@
 .claude/settings.local.json
 .claude/*.tmp.*
+node_modules/
+package-lock.json
