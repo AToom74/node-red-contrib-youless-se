@@ -478,9 +478,10 @@ module.exports = function(RED) {
                 cachedModel = (deviceInfo && deviceInfo.model) || node.model;
                 return cachedModel;
             } catch (error) {
-                // An error status (no /d on this firmware, wrong password) is an answer: remember the
-                // configured model. No answer at all (device down) is retried on the next poll.
-                if (error.response) {
+                // Only a 404 (this firmware has no /d) is a final answer: remember the configured model.
+                // Any other failure (device down, 401, 5xx) may be temporary and is retried on the next
+                // poll, because the configured model can differ from the real one.
+                if (error.response && error.response.status === 404) {
                     cachedModel = node.model;
                 }
                 node.warn(`Couldn't detect model: ${error.message}, using configured model: ${node.model}`);

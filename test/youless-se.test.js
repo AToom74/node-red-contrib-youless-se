@@ -13,7 +13,8 @@ function fakeMeter(routes) {
     const requests = [];
     const server = http.createServer((req, res) => {
         requests.push({ url: req.url, headers: req.headers });
-        const route = routes[req.url];
+        let route = routes[req.url];
+        if (typeof route === "function") route = route();
         if (route === undefined) {
             res.writeHead(404).end();
             return;
@@ -257,6 +258,20 @@ describe("youless-se node", function () {
             await start({ host: meter.host });
             await until(() => meter.count("/a?f=j") >= 3, 8000);
             assert.strictEqual(meter.count("/d"), 1);
+        });
+
+        it("asks /d again after a temporary error, so a wrong configured model is corrected later", async () => {
+            // The configured model (LS110) differs from the real one; /d fails twice, then answers.
+            let calls = 0;
+            meter = await fakeMeter({
+                "/d": () => (++calls <= 2 ? 503 : { model: "LS120" }),
+                "/a?f=j": { cnt: "1", pwr: 5 },
+                "/e?f=j": [{ pwr: 7 }],
+            });
+            const { out } = await start({ host: meter.host, model: "LS110" });
+            await until(() => meter.count("/d") >= 3, 8000);
+            await until(() => meter.count("/e?f=j") >= 1, 4000);
+            assert.ok(out);
         });
 
         it("asks /d again when the device did not answer at all", async () => {
