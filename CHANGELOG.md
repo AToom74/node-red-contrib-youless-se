@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Less log noise during an outage.** A failed poll still updates the node status (`error (n)`), but the warning is logged once and again only when the reason changes, instead of every poll. The same holds for `Couldn't detect model`, `Error getting phase data` and `Skipping poll`. When the meter answers again after failed polls, the node logs `YouLess reachable again after n failed polls`. The error after 10 failed polls is unchanged. ([#14](https://github.com/AToom74/node-red-contrib-youless-se/issues/14))
+
+## [1.3.0] - 2026-12-11
+
 ### Fixed
 
 - **A node closed within a second of its start no longer starts polling.** The delayed start is cancelled on close, and a closed node neither polls nor sends. ([#11](https://github.com/AToom74/node-red-contrib-youless-se/issues/11))
