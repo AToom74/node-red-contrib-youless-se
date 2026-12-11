@@ -278,6 +278,21 @@ module.exports = function(RED) {
         let intervalId = null;
         let errorCount = 0;
         let fetchInProgress = false; // guards against overlapping polls if a fetch outlasts the interval
+
+        // Warn about a condition once until it clears, so an outage of a few minutes at a 5 s interval
+        // does not fill the log with the same line every poll. The status is still updated every poll.
+        const warned = new Set();
+        function warnOnce(key, text) {
+            if (!warned.has(key)) {
+                warned.add(key);
+                node.warn(text);
+            }
+        }
+        function clearWarned(prefix) {
+            for (const key of [...warned]) {
+                if (key.startsWith(prefix)) warned.delete(key);
+            }
+        }
         const MAX_ERRORS = 10;
         let cachedModel = null;
         let startTimer = null; // delayed first start; must not fire after close
@@ -414,7 +429,8 @@ module.exports = function(RED) {
                 
                 // Try to get phase information
                 try {
-                    const phaseResponse = await axios.get(`${baseUrl}/f?f=j`, createRequestConfig());              
+                    const phaseResponse = await axios.get(`${baseUrl}/f?f=j`, createRequestConfig());
+                    warned.delete("phase");
                     if (phaseResponse.data) {
                         const phaseData = phaseResponse.data;
                         
@@ -445,7 +461,7 @@ module.exports = function(RED) {
                         if (phaseData.pts !== undefined) meterData.peakTimestamp = new Date(phaseData.pts * 1000).toISOString();
                     }
                 } catch (phaseError) {
-                    node.warn(`Error getting phase data: ${phaseError.message}`);
+                    warnOnce("phase", `Error getting phase data: ${phaseError.message}`);
                 }
             }
             
@@ -483,7 +499,7 @@ module.exports = function(RED) {
                 if (error.response && error.response.status === 404) {
                     cachedModel = node.model;
                 }
-                node.warn(`Couldn't detect model: ${error.message}, using configured model: ${node.model}`);
+                warnOnce("detect", `Couldn't detect model: ${error.message}, using configured model: ${node.model}`);
             }
 
             return node.model;
@@ -526,7 +542,7 @@ module.exports = function(RED) {
             // Skip this tick if the previous poll is still in flight, so a
             // slow response can't overlap with the next scheduled call
             if (fetchInProgress) {
-                node.warn("Skipping poll: previous fetch still in progress");
+                warnOnce("skip", "Skipping poll: previous fetch still in progress");
                 return;
             }
             fetchInProgress = true;
@@ -563,8 +579,13 @@ module.exports = function(RED) {
                     meterData = processObjectValues(meterData, node.decimalPlaces);
                 }
                 
-                // Reset error count on success
+                // Reset error count on success, and say so when this ends an outage
+                if (errorCount > 0) {
+                    node.log(`YouLess reachable again after ${errorCount} failed poll${errorCount === 1 ? "" : "s"}`);
+                }
                 errorCount = 0;
+                clearWarned("fetch:");
+                clearWarned("detect");
                 
                 // Update node status
                 const powerDisplay = meterData.isGenerating ? 
@@ -592,13 +613,15 @@ module.exports = function(RED) {
                 if (closed) return;
                 errorCount++;
                 node.status({fill: "red", shape: "ring", text: `error (${errorCount})`});
-                node.warn(`Error fetching YouLess data: ${error.message}`);
+                // Logged for the first failure and whenever the reason changes; the status shows the count
+                warnOnce(`fetch:${error.message}`, `Error fetching YouLess data: ${error.message}`);
                 
                 if (errorCount === MAX_ERRORS) {
                     node.error(`YouLess unreachable for ${MAX_ERRORS} polls — retrying`);
                 }
             } finally {
                 fetchInProgress = false;
+                warned.delete("skip");
             }
         }
         // Start polling

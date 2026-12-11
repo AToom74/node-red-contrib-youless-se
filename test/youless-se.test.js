@@ -19,6 +19,13 @@ function fakeMeter(routes) {
             res.writeHead(404).end();
             return;
         }
+        if (route === "slow") { // answers, but after longer than the poll interval
+            setTimeout(() => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ cnt: "1", pwr: 5 }));
+            }, 2500);
+            return;
+        }
         if (route === "drop") { // accepts the connection and hangs up: no HTTP answer
             req.socket.destroy();
             return;
@@ -232,6 +239,59 @@ describe("youless-se node", function () {
             const after = meter.count("/a?f=j");
             await sleep(1600);
             assert.strictEqual(meter.count("/a?f=j"), after);
+        });
+    });
+
+    describe("log volume", () => {
+        const calls = (node, method, pattern) =>
+            node[method].getCalls().filter((c) => pattern.test(String(c.args[0]))).length;
+
+        it("warns once for an outage and keeps the status current", async () => {
+            meter = await fakeMeter({ "/d": "drop", "/a?f=j": "drop" });
+            const { node } = await start({ host: meter.host });
+            await until(() => meter.count("/a?f=j") >= 4, 10000);
+            await sleep(300);
+            assert.strictEqual(calls(node, "warn", /Error fetching YouLess data/), 1);
+            assert.strictEqual(calls(node, "warn", /Couldn't detect model/), 1);
+            assert.match(lastStatus(node).text, /^error \(\d+\)$/);
+            assert.ok(Number(/\((\d+)\)/.exec(lastStatus(node).text)[1]) >= 4);
+        });
+
+        it("warns again when the reason changes", async () => {
+            let polls = 0;
+            meter = await fakeMeter({
+                "/d": { model: "LS110" },
+                "/a?f=j": () => (++polls <= 2 ? "drop" : 500),
+            });
+            const { node } = await start({ host: meter.host });
+            await until(() => polls >= 5, 10000);
+            await sleep(300);
+            assert.strictEqual(calls(node, "warn", /Error fetching YouLess data/), 2);
+        });
+
+        it("says so when the meter is reachable again, and warns again in a later outage", async () => {
+            let polls = 0;
+            meter = await fakeMeter({
+                "/d": { model: "LS110" },
+                "/a?f=j": () => {
+                    polls++;
+                    return polls <= 2 || (polls >= 5 && polls <= 6) ? "drop" : { cnt: "1", pwr: 5 };
+                },
+            });
+            const { node } = await start({ host: meter.host });
+            await until(() => polls >= 8, 12000);
+            await sleep(300);
+            // two outages of two polls each: one warning and one recovery message per outage
+            assert.strictEqual(calls(node, "warn", /Error fetching YouLess data/), 2);
+            assert.strictEqual(calls(node, "log", /reachable again after 2 failed polls/), 2);
+        });
+
+        it("warns once when polls are skipped because the meter answers slowly", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS110" }, "/a?f=j": "slow" });
+            const { node } = await start({ host: meter.host });
+            await until(() => meter.count("/a?f=j") >= 1, 5000);
+            await sleep(2800);
+            assert.strictEqual(calls(node, "warn", /Skipping poll/), 1);
         });
     });
 
