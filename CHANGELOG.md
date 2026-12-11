@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **A node closed within a second of its start no longer starts polling.** The delayed start is cancelled on close, and a closed node neither polls nor sends. ([#11](https://github.com/AToom74/node-red-contrib-youless-se/issues/11))
+- **Model detection is asked once.** When `/d` answers with an error status or without a model, the configured model is remembered instead of asking `/d` on every poll; a `restart` message asks again. A device that does not answer at all is still retried. ([#12](https://github.com/AToom74/node-red-contrib-youless-se/issues/12))
+- **A response that is not a reading is an error** (error status and warning) instead of an empty or `NaN` payload: an LS110 answer without a numeric `pwr`, an LS120 answer that is empty or has no numeric `pwr`. ([#13](https://github.com/AToom74/node-red-contrib-youless-se/issues/13))
+- **Behaviour change (LS120):** `delivered` and `returned` are left out of the payload when the meter reports neither tariff, and a tariff the meter does not report is `null`; before, both were `0`. ([#13](https://github.com/AToom74/node-red-contrib-youless-se/issues/13))
+
+### Changed
+
+- **Auto-discover** honours the netmask (a subnet wider than a /24 is limited to the /24 around the machine), skips host-side Docker/libvirt bridge interfaces, does not scan the machine's own address, and skips the other probes for an address that does not answer at all. ([#15](https://github.com/AToom74/node-red-contrib-youless-se/issues/15))
+
+### Removed
+
+- Unused `dns.lookup` and `netmask` code. ([#15](https://github.com/AToom74/node-red-contrib-youless-se/issues/15))
+
 ## [1.2.0] - 2026-08-05
 
 ### Security

@@ -1,242 +1,267 @@
-module.exports = function(RED) {
-    "use strict";
-    const axios = require('axios');
-    const dns = require('dns');
-    const { networkInterfaces } = require('os');
-    const { promisify } = require('util');
-    const lookup = promisify(dns.lookup);
-    const reverse = promisify(dns.reverse);
+"use strict";
+const axios = require('axios');
+const dns = require('dns');
+const { networkInterfaces } = require('os');
+const { promisify } = require('util');
+const reverse = promisify(dns.reverse);
 
-    // Get local network interfaces to determine network ranges to scan
-    function getLocalNetworks() {
-        const nets = networkInterfaces();
-        const networks = [];
-        
-        for (const name of Object.keys(nets)) {
-            for (const net of nets[name]) {
-                // Skip over non-IPv4 and internal (loopback) addresses
-                if (net.family === 'IPv4' && !net.internal) {
-                    // Extract network part of the IP
-                    const parts = net.address.split('.');
-                    if (parts.length === 4) {
-                        networks.push({
-                            base: `${parts[0]}.${parts[1]}.${parts[2]}`,
-                            netmask: net.netmask
-                        });
-                    }
-                }
+// Host-side bridge and virtual interfaces (Docker, libvirt, ...) are not the LAN the meter sits on.
+const CONTAINER_INTERFACE = /^(docker\d*|br-.+|veth.+|virbr\d*)$/;
+function isContainerInterface(name) {
+    return CONTAINER_INTERFACE.test(name);
+}
+
+function ipToInt(ip) {
+    return ip.split('.').reduce((acc, octet) => (acc << 8) + Number(octet), 0) >>> 0;
+}
+
+function intToIp(n) {
+    return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+}
+
+// Host addresses on the subnet of address/netmask, without the network and broadcast addresses and
+// without the address itself. A subnet wider than a /24 is limited to the /24 containing the address.
+function subnetHosts(address, netmask) {
+    const own = ipToInt(address);
+    const mask = Math.max(ipToInt(netmask), 0xFFFFFF00);
+    const network = (own & mask) >>> 0;
+    const broadcast = (network | (~mask >>> 0)) >>> 0;
+    const hosts = [];
+    for (let n = network + 1; n < broadcast; n++) {
+        if (n !== own) hosts.push(intToIp(n));
+    }
+    return hosts;
+}
+
+// All host addresses to probe, over the LAN interfaces of this machine.
+function getLocalHosts() {
+    const hosts = new Set();
+    for (const [name, addresses] of Object.entries(networkInterfaces())) {
+        if (isContainerInterface(name)) continue;
+        for (const net of addresses) {
+            // Skip over non-IPv4 and internal (loopback) addresses
+            if (net.family === 'IPv4' && !net.internal) {
+                subnetHosts(net.address, net.netmask).forEach(h => hosts.add(h));
             }
         }
-        
-        return networks;
     }
+    return [...hosts];
+}
 
-    // Function to ping a potential YouLess device
-    async function pingYouLess(ip) {
+// Function to ping a potential YouLess device
+async function pingYouLess(ip) {
+    try {
+        // First try to get the device model information from /d endpoint
+        // This works for both LS110 and LS120
+        let model = "Unknown";
+        let mac = "";
+        let isYouLess = false;
+        
         try {
-            // First try to get the device model information from /d endpoint
-            // This works for both LS110 and LS120
-            let model = "Unknown";
-            let mac = "";
-            let isYouLess = false;
+            const modelResponse = await axios.get(`http://${ip}/d`, {
+                timeout: 2000,
+                validateStatus: function (status) {
+                    return status < 500; // Accept all responses < 500
+                }
+            });
             
+            if (modelResponse.status === 200 && modelResponse.data) {
+                // Parse JSON if it's a string
+                let deviceInfo = modelResponse.data;
+                if (typeof deviceInfo === 'string') {
+                    try {
+                        deviceInfo = JSON.parse(deviceInfo);
+                    } catch (e) {
+                        // If it fails to parse, just continue
+                    }
+                }
+                
+                // Extract model and MAC if available
+                if (deviceInfo.model) {
+                    model = deviceInfo.model;
+                    isYouLess = true; // If we got a model, it's likely a YouLess device
+                }
+                if (deviceInfo.mac) {
+                    mac = deviceInfo.mac;
+                }
+            }
+        } catch (modelError) {
+            // No HTTP answer at all (timeout, refused, unreachable): nothing listens here, so skip the
+            // other probes. An error status still means a web server answered; keep probing.
+            if (!modelError.response) return null;
+        }
+        
+        // If we haven't confirmed it's a YouLess, try an endpoint check based on potential model
+        if (!isYouLess) {
             try {
-                const modelResponse = await axios.get(`http://${ip}/d`, {
+                // For LS110, check the /a?f=j endpoint
+                const ls110Response = await axios.get(`http://${ip}/a?f=j`, {
                     timeout: 2000,
                     validateStatus: function (status) {
-                        return status < 500; // Accept all responses < 500
+                        return status < 500;
                     }
                 });
                 
-                if (modelResponse.status === 200 && modelResponse.data) {
-                    // Parse JSON if it's a string
-                    let deviceInfo = modelResponse.data;
-                    if (typeof deviceInfo === 'string') {
-                        try {
-                            deviceInfo = JSON.parse(deviceInfo);
-                        } catch (e) {
-                            // If it fails to parse, just continue
-                        }
-                    }
-                    
-                    // Extract model and MAC if available
-                    if (deviceInfo.model) {
-                        model = deviceInfo.model;
-                        isYouLess = true; // If we got a model, it's likely a YouLess device
-                    }
-                    if (deviceInfo.mac) {
-                        mac = deviceInfo.mac;
+                if (ls110Response.status === 200 && ls110Response.data) {
+                    // Check for LS110-specific data pattern
+                    const data = ls110Response.data;
+                    if (data.cnt !== undefined && data.pwr !== undefined) {
+                        isYouLess = true;
+                        model = "LS110"; // If /a?f=j works, it's likely an LS110
                     }
                 }
-            } catch (modelError) {
-                // Couldn't get model info, continue with other checks
+            } catch (ls110Error) {
+                // Not an LS110 or not responding to that endpoint
             }
             
-            // If we haven't confirmed it's a YouLess, try an endpoint check based on potential model
+            // If still not confirmed, try LS120 endpoint
             if (!isYouLess) {
                 try {
-                    // For LS110, check the /a?f=j endpoint
-                    const ls110Response = await axios.get(`http://${ip}/a?f=j`, {
+                    const ls120Response = await axios.get(`http://${ip}/e?f=j`, {
                         timeout: 2000,
                         validateStatus: function (status) {
                             return status < 500;
                         }
                     });
                     
-                    if (ls110Response.status === 200 && ls110Response.data) {
-                        // Check for LS110-specific data pattern
-                        const data = ls110Response.data;
-                        if (data.cnt !== undefined && data.pwr !== undefined) {
+                    if (ls120Response.status === 200 && ls120Response.data) {
+                        // Check for LS120-specific data pattern
+                        if (Array.isArray(ls120Response.data) && 
+                            ls120Response.data.length > 0 && 
+                            (ls120Response.data[0].pwr !== undefined || ls120Response.data[0].net !== undefined)) {
                             isYouLess = true;
-                            model = "LS110"; // If /a?f=j works, it's likely an LS110
+                            model = "LS120"; // If /e?f=j works, it's likely an LS120
                         }
                     }
-                } catch (ls110Error) {
-                    // Not an LS110 or not responding to that endpoint
+                } catch (ls120Error) {
+                    // Not an LS120 or not responding to that endpoint
                 }
-                
-                // If still not confirmed, try LS120 endpoint
-                if (!isYouLess) {
-                    try {
-                        const ls120Response = await axios.get(`http://${ip}/e?f=j`, {
-                            timeout: 2000,
-                            validateStatus: function (status) {
-                                return status < 500;
-                            }
-                        });
-                        
-                        if (ls120Response.status === 200 && ls120Response.data) {
-                            // Check for LS120-specific data pattern
-                            if (Array.isArray(ls120Response.data) && 
-                                ls120Response.data.length > 0 && 
-                                (ls120Response.data[0].pwr !== undefined || ls120Response.data[0].net !== undefined)) {
-                                isYouLess = true;
-                                model = "LS120"; // If /e?f=j works, it's likely an LS120
-                            }
-                        }
-                    } catch (ls120Error) {
-                        // Not an LS120 or not responding to that endpoint
-                    }
+            }
+        }
+        
+        // If we've confirmed it's a YouLess device, return the details
+        if (isYouLess) {
+            let name = null;
+            // Try to get hostname
+            try {
+                const hostnames = await reverse(ip);
+                if (hostnames && hostnames.length > 0) {
+                    name = hostnames[0];
                 }
+            } catch (e) {
+                // Ignore reverse lookup errors
             }
             
-            // If we've confirmed it's a YouLess device, return the details
-            if (isYouLess) {
-                let name = null;
-                // Try to get hostname
-                try {
-                    const hostnames = await reverse(ip);
-                    if (hostnames && hostnames.length > 0) {
-                        name = hostnames[0];
-                    }
-                } catch (e) {
-                    // Ignore reverse lookup errors
-                }
-                
-                return {
-                    ip: ip,
-                    name: name,
-                    model: model,
-                    mac: mac
-                };
+            return {
+                ip: ip,
+                name: name,
+                model: model,
+                mac: mac
+            };
+        }
+        
+        return null;
+    } catch (error) {
+        // Ignore errors, device is not a YouLess or not responsive
+        return null;
+    }
+}
+
+// Maximum number of IPs to probe concurrently, to avoid opening
+// hundreds of simultaneous connections against the LAN at once.
+const SCAN_CONCURRENCY = 20;
+
+// Main YouLess discovery function
+async function discoverYouLess() {
+    const devices = [];
+    const ips = getLocalHosts();
+
+    // Scan in bounded batches instead of firing every request at once
+    for (let i = 0; i < ips.length; i += SCAN_CONCURRENCY) {
+        const batch = ips.slice(i, i + SCAN_CONCURRENCY);
+        const results = await Promise.all(batch.map(pingYouLess));
+        for (const result of results) {
+            if (result) {
+                devices.push(result);
             }
+        }
+    }
+
+    return devices;
+}
+
+// Helper function to round numbers to specified decimal places
+function roundToDecimalPlaces(value, decimalPlaces) {
+    if (decimalPlaces < 0 || !Number.isFinite(value) || isNaN(value)) {
+        return value; // Return unchanged if invalid
+    }
+    
+    const factor = Math.pow(10, decimalPlaces);
+    return Math.round(value * factor) / factor;
+}
+
+// Helper function to process objects recursively and round all number values
+function processObjectValues(obj, decimalPlaces) {
+    if (obj === null || typeof obj !== 'object') {
+        return obj;
+    }
+    
+    // For arrays, process each item
+    if (Array.isArray(obj)) {
+        return obj.map(item => processObjectValues(item, decimalPlaces));
+    }
+    
+    // For objects, process each property
+    const result = {};
+    for (const key in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
+            const value = obj[key];
             
-            return null;
-        } catch (error) {
-            // Ignore errors, device is not a YouLess or not responsive
-            return null;
-        }
-    }
-
-    // Maximum number of IPs to probe concurrently, to avoid opening
-    // hundreds of simultaneous connections against the LAN at once.
-    const SCAN_CONCURRENCY = 20;
-
-    // Main YouLess discovery function
-    async function discoverYouLess() {
-        const networks = getLocalNetworks();
-        const devices = [];
-        const ips = [];
-
-        // Build the full list of IPs to scan (1-254 for typical home networks)
-        for (const network of networks) {
-            for (let i = 1; i <= 254; i++) {
-                ips.push(`${network.base}.${i}`);
+            if (typeof value === 'number') {
+                result[key] = roundToDecimalPlaces(value, decimalPlaces);
+            } else if (typeof value === 'object' && value !== null) {
+                result[key] = processObjectValues(value, decimalPlaces);
+            } else {
+                result[key] = value;
             }
         }
-
-        // Scan in bounded batches instead of firing every request at once
-        for (let i = 0; i < ips.length; i += SCAN_CONCURRENCY) {
-            const batch = ips.slice(i, i + SCAN_CONCURRENCY);
-            const results = await Promise.all(batch.map(pingYouLess));
-            for (const result of results) {
-                if (result) {
-                    devices.push(result);
-                }
-            }
-        }
-
-        return devices;
     }
+    
+    return result;
+}
 
-    // Helper function to round numbers to specified decimal places
-    function roundToDecimalPlaces(value, decimalPlaces) {
-        if (decimalPlaces < 0 || !Number.isFinite(value) || isNaN(value)) {
-            return value; // Return unchanged if invalid
-        }
-        
-        const factor = Math.pow(10, decimalPlaces);
-        return Math.round(value * factor) / factor;
-    }
+// Basic hostname/IP sanity check. node.host is config-time (set in the
+// editor, not overridable by incoming messages) but it is interpolated
+// directly into the request URL, so reject anything containing
+// characters that have no place in a hostname/IPv4/IPv6 address.
+const HOST_PATTERN = /^[a-zA-Z0-9.\-:]+$/;
+function isValidHost(host) {
+    return typeof host === 'string' && host.trim() !== "" && HOST_PATTERN.test(host.trim());
+}
 
-    // Helper function to process objects recursively and round all number values
-    function processObjectValues(obj, decimalPlaces) {
-        if (obj === null || typeof obj !== 'object') {
-            return obj;
-        }
-        
-        // For arrays, process each item
-        if (Array.isArray(obj)) {
-            return obj.map(item => processObjectValues(item, decimalPlaces));
-        }
-        
-        // For objects, process each property
-        const result = {};
-        for (const key in obj) {
-            if (Object.prototype.hasOwnProperty.call(obj, key)) {
-                const value = obj[key];
-                
-                if (typeof value === 'number') {
-                    result[key] = roundToDecimalPlaces(value, decimalPlaces);
-                } else if (typeof value === 'object' && value !== null) {
-                    result[key] = processObjectValues(value, decimalPlaces);
-                } else {
-                    result[key] = value;
-                }
-            }
-        }
-        
-        return result;
-    }
+// Delivery or return block of the LS120. A tariff the meter does not report is null and left out of the
+// total; when neither tariff is reported there is no block at all (instead of a reading of 0).
+function tariffBlock(tariff1, tariff2) {
+    const has1 = Number.isFinite(tariff1);
+    const has2 = Number.isFinite(tariff2);
+    if (!has1 && !has2) return undefined;
+    return {
+        total: (has1 ? tariff1 : 0) + (has2 ? tariff2 : 0),
+        tariff1: has1 ? tariff1 : null,
+        tariff2: has2 ? tariff2 : null
+    };
+}
 
-    // Basic hostname/IP sanity check. node.host is config-time (set in the
-    // editor, not overridable by incoming messages) but it is interpolated
-    // directly into the request URL, so reject anything containing
-    // characters that have no place in a hostname/IPv4/IPv6 address.
-    const HOST_PATTERN = /^[a-zA-Z0-9.\-:]+$/;
-    function isValidHost(host) {
-        return typeof host === 'string' && host.trim() !== "" && HOST_PATTERN.test(host.trim());
-    }
+// Helper function to parse numeric string that might contain a comma instead of a period
+function parseNumericString(str) {
+    if (typeof str !== 'string') return str;
+    // Replace comma with period and trim whitespace
+    const cleaned = str.trim().replace(',', '.');
+    const num = parseFloat(cleaned);
+    return isNaN(num) ? str : num;
+}
 
-    // Helper function to parse numeric string that might contain a comma instead of a period
-    function parseNumericString(str) {
-        if (typeof str !== 'string') return str;
-        // Replace comma with period and trim whitespace
-        const cleaned = str.trim().replace(',', '.');
-        const num = parseFloat(cleaned);
-        return isNaN(num) ? str : num;
-    }
-
+module.exports = function(RED) {
     function YoulessNode(config) {
         RED.nodes.createNode(this, config);
         const node = this;
@@ -263,6 +288,8 @@ module.exports = function(RED) {
         let fetchInProgress = false; // guards against overlapping polls if a fetch outlasts the interval
         const MAX_ERRORS = 10;
         let cachedModel = null;
+        let startTimer = null; // delayed first start; must not fire after close
+        let closed = false;
         
         // Set initial status
         node.status({fill: "grey", shape: "dot", text: "not running"});
@@ -298,6 +325,11 @@ module.exports = function(RED) {
             // Process LS110 data
             const data = response.data;
             
+            // A 200 without a numeric power (an HTML page, an empty body) is not a reading
+            if (!data || !Number.isFinite(data.pwr)) {
+                throw new Error('Unexpected response from /a?f=j: no numeric "pwr"');
+            }
+
             // Extract electricity values
             meterData.power = data.pwr;
             meterData.isGenerating = data.pwr < 0;
@@ -332,6 +364,12 @@ module.exports = function(RED) {
             // Fetch main energy data from the LS120 JSON endpoint
             const energyResponse = await axios.get(`${baseUrl}/e?f=j`, createRequestConfig());
 
+            // An empty array or a reading without a numeric power is not a reading
+            const first = Array.isArray(energyResponse.data) ? energyResponse.data[0] : undefined;
+            if (!first || !Number.isFinite(first.pwr)) {
+                throw new Error('Unexpected response from /e?f=j: no numeric "pwr"');
+            }
+
             // Process LS120 energy data
             if (energyResponse.data && Array.isArray(energyResponse.data) && energyResponse.data.length > 0) {
                 const data = energyResponse.data[0];
@@ -345,17 +383,10 @@ module.exports = function(RED) {
                 meterData.net = data.net;  // Net meter reading (can be negative if generating more than consuming)
                 
                 // P1/P2 are delivery (consumption) meters, N1/N2 are return (generation) meters
-                meterData.delivered = {
-                    total: (data.p1 || 0) + (data.p2 || 0),
-                    tariff1: data.p1 || 0,
-                    tariff2: data.p2 || 0
-                };
-                
-                meterData.returned = {
-                    total: (data.n1 || 0) + (data.n2 || 0),
-                    tariff1: data.n1 || 0,
-                    tariff2: data.n2 || 0
-                };
+                const delivered = tariffBlock(data.p1, data.p2);
+                if (delivered) meterData.delivered = delivered;
+                const returned = tariffBlock(data.n1, data.n2);
+                if (returned) meterData.returned = returned;
                 
                 // S0 pulse counter
                 if (data.cs0 !== undefined) {
@@ -433,26 +464,25 @@ module.exports = function(RED) {
                 // Try to get model information from /d endpoint
                 const modelResponse = await axios.get(`http://${node.host}/d`, createRequestConfig());
 
-                if (modelResponse.data) {
-                    // Parse JSON if it's a string
-                    let deviceInfo = modelResponse.data;
-                    if (typeof deviceInfo === 'string') {
-                        try {
-                            deviceInfo = JSON.parse(deviceInfo);
-                        } catch (e) {
-                            // If it fails to parse, just use the configured model
-                            return node.model;
-                        }
-                    }
-
-                    // Cache and return detected model if available
-                    if (deviceInfo.model) {
-                        cachedModel = deviceInfo.model;
-                        return cachedModel;
+                // Parse JSON if it's a string
+                let deviceInfo = modelResponse.data;
+                if (typeof deviceInfo === 'string') {
+                    try {
+                        deviceInfo = JSON.parse(deviceInfo);
+                    } catch (e) {
+                        deviceInfo = null;
                     }
                 }
+
+                // The device answered: remember the outcome, also when it names no model
+                cachedModel = (deviceInfo && deviceInfo.model) || node.model;
+                return cachedModel;
             } catch (error) {
-                // If we can't detect the model, fall back to the configured model
+                // An error status (no /d on this firmware, wrong password) is an answer: remember the
+                // configured model. No answer at all (device down) is retried on the next poll.
+                if (error.response) {
+                    cachedModel = node.model;
+                }
                 node.warn(`Couldn't detect model: ${error.message}, using configured model: ${node.model}`);
             }
 
@@ -492,6 +522,7 @@ module.exports = function(RED) {
 
         // Fetch data from YouLess meter
         async function fetchData() {
+            if (closed) return;
             // Skip this tick if the previous poll is still in flight, so a
             // slow response can't overlap with the next scheduled call
             if (fetchInProgress) {
@@ -524,6 +555,9 @@ module.exports = function(RED) {
                     }
                 }
                 
+                // The node may have been closed while the request was in flight
+                if (closed) return;
+
                 // Apply decimal places formatting if enabled
                 if (node.decimalPlaces >= 0) {
                     meterData = processObjectValues(meterData, node.decimalPlaces);
@@ -555,6 +589,7 @@ module.exports = function(RED) {
                     payload: meterData
                 });
             } catch (error) {
+                if (closed) return;
                 errorCount++;
                 node.status({fill: "red", shape: "ring", text: `error (${errorCount})`});
                 node.warn(`Error fetching YouLess data: ${error.message}`);
@@ -568,8 +603,8 @@ module.exports = function(RED) {
         }
         // Start polling
         function startPolling() {
-            // If already polling, don't start again
-            if (intervalId !== null) return;
+            // A closed node never polls again; if already polling, don't start again
+            if (closed || intervalId !== null) return;
             
             // Validate configuration before starting
             if (!validateConfig()) {
@@ -618,13 +653,19 @@ module.exports = function(RED) {
         // Start polling when the node is deployed (if configured)
         if (this.startAutomatically) {
             // Use a small delay to ensure all initialization is complete
-            setTimeout(() => {
+            startTimer = setTimeout(() => {
+                startTimer = null;
                 startPolling();
             }, 1000);
         }
 
         // Clean up on node removal or redeploy
         node.on('close', function() {
+            closed = true;
+            if (startTimer !== null) {
+                clearTimeout(startTimer);
+                startTimer = null;
+            }
             stopPolling();
         });
     }
@@ -655,3 +696,6 @@ module.exports = function(RED) {
         }
     });
 };
+
+// Exported for the tests only; Node-RED ignores extra properties on the module function.
+module.exports.helpers = { pingYouLess, subnetHosts, isContainerInterface, tariffBlock };

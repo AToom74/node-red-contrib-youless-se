@@ -4,6 +4,7 @@ const assert = require("assert");
 const http = require("http");
 const helper = require("node-red-node-test-helper");
 const youlessNode = require("../youless-se.js");
+const { pingYouLess, subnetHosts, isContainerInterface, tariffBlock } = youlessNode.helpers;
 
 helper.init(require.resolve("node-red"));
 
@@ -17,8 +18,16 @@ function fakeMeter(routes) {
             res.writeHead(404).end();
             return;
         }
+        if (route === "drop") { // accepts the connection and hangs up: no HTTP answer
+            req.socket.destroy();
+            return;
+        }
         if (typeof route === "number") {
             res.writeHead(route).end();
+            return;
+        }
+        if (typeof route === "string") { // not JSON, for example a login page
+            res.writeHead(200, { "Content-Type": "text/html" }).end(route);
             return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -225,24 +234,49 @@ describe("youless-se node", function () {
         });
     });
 
-    // Known gaps, tracked as issues. Remove the skip together with the fix.
-    describe("known issues", () => {
-        it.skip("does not start polling on a node that was closed during the start delay (#11)", async () => {
+    describe("closing", () => {
+        it("does not start polling on a node that was closed during the start delay", async () => {
             meter = await fakeMeter({ "/d": { model: "LS110" }, "/a?f=j": { cnt: "1", pwr: 5 } });
             await start({ host: meter.host });
             await helper.unload();
             await sleep(2500);
             assert.strictEqual(meter.requests.length, 0);
         });
+    });
 
-        it.skip("asks /d once when it fails, not on every poll (#12)", async () => {
+    describe("model detection", () => {
+        it("asks /d once when the device has no /d, not on every poll", async () => {
             meter = await fakeMeter({ "/a?f=j": { cnt: "1", pwr: 5 } }); // /d answers 404
             await start({ host: meter.host });
             await until(() => meter.count("/a?f=j") >= 3, 8000);
             assert.strictEqual(meter.count("/d"), 1);
         });
 
-        it.skip("treats a response without a numeric power as an error (#13)", async () => {
+        it("asks /d once when it answers without a model", async () => {
+            meter = await fakeMeter({ "/d": { mac: "aa:bb" }, "/a?f=j": { cnt: "1", pwr: 5 } });
+            await start({ host: meter.host });
+            await until(() => meter.count("/a?f=j") >= 3, 8000);
+            assert.strictEqual(meter.count("/d"), 1);
+        });
+
+        it("asks /d again when the device did not answer at all", async () => {
+            meter = await fakeMeter({ "/d": "drop", "/a?f=j": "drop" });
+            await start({ host: meter.host });
+            await until(() => meter.count("/d") >= 3, 8000);
+        });
+
+        it("asks /d again after a restart message", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS110" }, "/a?f=j": { cnt: "1", pwr: 5 } });
+            const { node, out } = await start({ host: meter.host });
+            await nextMessage(out);
+            assert.strictEqual(meter.count("/d"), 1);
+            node.receive({ payload: "restart" });
+            await until(() => meter.count("/d") === 2);
+        });
+    });
+
+    describe("response validation", () => {
+        it("treats an LS120 reading without a numeric power as an error", async () => {
             meter = await fakeMeter({ "/d": { model: "LS120" }, "/e?f=j": [] });
             const { node, out } = await start({ host: meter.host, model: "LS120" });
             let sent = 0;
@@ -251,6 +285,96 @@ describe("youless-se node", function () {
             await sleep(300);
             assert.strictEqual(sent, 0);
             assert.match(lastStatus(node).text, /^error/);
+        });
+
+        it("treats an LS110 answer that is not a reading (a web page) as an error", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS110" }, "/a?f=j": "<html>login</html>" });
+            const { node, out } = await start({ host: meter.host });
+            let sent = 0;
+            out.on("input", () => sent++);
+            await until(() => meter.count("/a?f=j") >= 1);
+            await sleep(300);
+            assert.strictEqual(sent, 0);
+            assert.match(lastStatus(node).text, /^error/);
+        });
+
+        it("leaves out the delivery and return blocks the meter does not report", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS120" }, "/e?f=j": [{ pwr: 100, net: 5000 }] });
+            const { out } = await start({ host: meter.host, model: "LS120" });
+            const { payload } = await nextMessage(out);
+            assert.strictEqual(payload.power, 100);
+            assert.strictEqual(payload.delivered, undefined);
+            assert.strictEqual(payload.returned, undefined);
+        });
+
+        it("keeps a missing tariff as null and a reported 0 as 0", () => {
+            assert.deepStrictEqual(tariffBlock(5, undefined), { total: 5, tariff1: 5, tariff2: null });
+            assert.deepStrictEqual(tariffBlock(0, 0), { total: 0, tariff1: 0, tariff2: 0 });
+            assert.strictEqual(tariffBlock(undefined, undefined), undefined);
+        });
+    });
+});
+
+describe("youless-se discovery", function () {
+    this.timeout(15000);
+
+    describe("subnetHosts", () => {
+        it("lists the hosts of a /24 except the machine itself", () => {
+            const hosts = subnetHosts("192.168.1.10", "255.255.255.0");
+            assert.strictEqual(hosts.length, 253);
+            assert.strictEqual(hosts[0], "192.168.1.1");
+            assert.strictEqual(hosts[hosts.length - 1], "192.168.1.254");
+            assert.ok(!hosts.includes("192.168.1.10"));
+        });
+
+        it("honours a smaller subnet", () => {
+            assert.deepStrictEqual(subnetHosts("192.168.1.130", "255.255.255.252"), ["192.168.1.129"]);
+            assert.strictEqual(subnetHosts("192.168.1.130", "255.255.255.128").length, 125);
+        });
+
+        it("limits a wider subnet to the /24 around the machine", () => {
+            const hosts = subnetHosts("10.1.2.3", "255.255.0.0");
+            assert.strictEqual(hosts.length, 253);
+            assert.ok(hosts.every((h) => h.startsWith("10.1.2.")));
+        });
+    });
+
+    it("recognises host-side container networks by interface name", () => {
+        for (const name of ["docker0", "br-1a2b3c", "veth12ab", "virbr0"]) assert.ok(isContainerInterface(name), name);
+        for (const name of ["eth0", "en0", "wlan0", "enp3s0", "bridge0"]) assert.ok(!isContainerInterface(name), name);
+    });
+
+    describe("pingYouLess", () => {
+        let meter;
+        afterEach(async () => {
+            if (meter) await meter.close();
+            meter = undefined;
+        });
+
+        it("identifies a meter by /d", async () => {
+            meter = await fakeMeter({ "/d": { model: "LS120", mac: "aa:bb" } });
+            const found = await pingYouLess(meter.host);
+            assert.strictEqual(found.model, "LS120");
+            assert.strictEqual(found.mac, "aa:bb");
+            assert.strictEqual(meter.requests.length, 1);
+        });
+
+        it("falls back to the data endpoints when /d does not exist", async () => {
+            meter = await fakeMeter({ "/a?f=j": { cnt: "1", pwr: 5 } });
+            const found = await pingYouLess(meter.host);
+            assert.strictEqual(found.model, "LS110");
+        });
+
+        it("ignores a web server that is not a YouLess", async () => {
+            meter = await fakeMeter({});
+            assert.strictEqual(await pingYouLess(meter.host), null);
+            assert.strictEqual(meter.requests.length, 3);
+        });
+
+        it("does not try the other endpoints when nothing answers", async () => {
+            meter = await fakeMeter({ "/d": "drop", "/a?f=j": "drop", "/e?f=j": "drop" });
+            assert.strictEqual(await pingYouLess(meter.host), null);
+            assert.strictEqual(meter.requests.length, 1);
         });
     });
 });
