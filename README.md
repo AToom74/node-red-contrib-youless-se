@@ -6,7 +6,7 @@ Node-RED node for [YouLess](https://www.youless.nl/) energy meters (LS110 and LS
 
 Upstream permanently stopped polling after 10 consecutive failures (`clearInterval`), recoverable only by redeploying the flow. A network interruption longer than a few polls, such as a switch or AP reboot, would silently kill the node until manual intervention. This fork keeps retrying, logs a failing poll once per reason, and logs when the meter is reachable again.
 
-Tested with an LS120 (Enelogic firmware) and an LS110 with PVOutput firmware.
+The maintainer tests against an LS120 with standard firmware. The LS110 code path (including LS110 with PVOutput firmware) is only covered by the automated tests against a fake meter.
 
 ## Installation
 
@@ -26,7 +26,7 @@ Restart Node-RED afterwards.
 
 ### Supported versions
 
-The test suite (`npm test`) runs on Node.js 22 and 24 against Node-RED 5. The node also runs on Node-RED 4.1 on Node.js 22. `package.json` still declares older minimums (`node` 14, `node-red` 2.0); those are not tested.
+Node.js 22 or newer and Node-RED 4.1 or newer (`engines` and `node-red.version` in `package.json`). The test suite (`npm test`) runs on Node.js 22 and 24 against Node-RED 5; Node-RED 4.1 on Node.js 22 is what runs in production.
 
 ## Configuration
 
