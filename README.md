@@ -83,7 +83,7 @@ LS120:
 | `delivered`, `returned` | `{ total, tariff1, tariff2 }` in kWh: consumption from and delivery to the grid. |
 | `s0` | `{ counter, power, timestamp }` of the S0 input, if present. |
 | `gas`, `water` | `{ counter, timestamp }`, if the meter exposes them. |
-| `phases` | `{ L1, L2, L3 }`, each `{ current, voltage, power }`. Firmware 1.5 and later. |
+| `phases` | `{ L1, L2, L3 }`, each `{ current, voltage, power }`. Only if the meter serves `/f` (newer firmware). |
 | `tariff`, `activePower`, `peakPower`, `peakTimestamp` | Extra values from the phase endpoint, if reported. |
 
 ## Development
