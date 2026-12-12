@@ -19,7 +19,7 @@ npm install git+https://github.com/AToom74/node-red-contrib-youless-se.git
 Pin a release by adding its tag, so an install never picks up unreleased changes:
 
 ```bash
-npm install git+https://github.com/AToom74/node-red-contrib-youless-se.git#v1.3.1
+npm install git+https://github.com/AToom74/node-red-contrib-youless-se.git#v1.4.0
 ```
 
 Restart Node-RED afterwards.
